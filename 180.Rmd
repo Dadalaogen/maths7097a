@@ -1,0 +1,570 @@
+---
+title: "Emotional Geography in 'Around the World in 80 Days': A Computational Analysis"
+author: "Name"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    fig_caption: true
+    keep_tex: false
+    latex_engine: pdflatex
+header-includes:
+  - \usepackage{longtable}
+  - \usepackage{booktabs}
+  - \usepackage{array}
+  - \usepackage{multirow}
+  - \usepackage{float}
+  - \usepackage[table]{xcolor}
+  - \definecolor{darkgreen}{rgb}{0,0.5,0}
+  - \definecolor{darkred}{rgb}{0.5,0,0}
+  - \definecolor{lightgreen}{rgb}{0.9,1,0.9}
+  - \definecolor{lightcoral}{rgb}{0.94,0.5,0.5}
+  - \definecolor{lightgray}{rgb}{0.9,0.9,0.9}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,  # Hide code in PDF
+  warning = FALSE,
+  message = FALSE,
+  fig.align = 'center',
+  fig.width = 8,
+  fig.height = 5,
+  fig.pos = 'H',
+  cache = TRUE
+)
+
+# Function to handle kable styling for PDF
+kable_pdf <- function(x, ...) {
+  kable(x, ..., format = "latex", booktabs = TRUE) %>%
+    kable_styling(latex_options = c("hold_position", "scale_down"))
+}
+```
+
+
+
+# Step 1: Setup and Data Loading
+
+```{r libraries}
+# Load all required libraries
+library(tidyverse)
+library(tidytext)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(textdata)
+library(ggcorrplot)
+library(zoo)
+
+# Set theme for all plots
+theme_set(theme_minimal())
+```
+
+```{r data-loading}
+# Load the novel data
+data <- read.csv("around_world_80_days.csv")
+data <- data %>% select(-X)
+
+# Add text metrics
+data <- data %>%
+  mutate(
+    text_length = nchar(text),
+    word_count = str_count(text, "\\S+")
+  )
+
+# Summary statistics
+summary_stats <- data %>%
+  summarize(
+    total_chapters = n(),
+    avg_words_per_chapter = mean(word_count),
+    sd_words = sd(word_count),
+    total_words = sum(word_count)
+  )
+
+kable_pdf(summary_stats,
+      caption = "Summary Statistics of the Novel",
+      digits = 0)
+```
+
+## Chapter Length Distribution
+
+```{r chapter-length, fig.cap="Chapter Length Distribution"}
+ggplot(data, aes(x = chapter, y = word_count)) +
+  geom_col(fill = "steelblue", alpha = 0.8) +
+  geom_hline(yintercept = mean(data$word_count), 
+             linetype = "dashed", color = "red", alpha = 0.7) +
+  labs(x = "Chapter", y = "Number of Words",
+       title = "Chapter Length Distribution",
+       subtitle = "Red line indicates average chapter length") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Step 2: Location Extraction and Analysis
+
+## Define Major Locations
+
+```{r locations-setup}
+# Define all 15 major locations based on the novel's route
+major_locations <- c(
+  "London", "Paris", "Turin", "Brindisi", "Suez", "Aden",
+  "Bombay", "Calcutta", "Singapore", "Hong Kong",
+  "Shanghai", "Yokohama", "San Francisco", "New York", "Liverpool"
+)
+
+# Improved location finding function with word boundaries
+find_locations <- function(text, location_list) {
+  found <- c()
+  for (loc in location_list) {
+    # Use word boundaries to avoid partial matches
+    pattern <- paste0("\\b", loc, "\\b")
+    count <- str_count(text, regex(pattern, ignore_case = TRUE))
+    if (count > 0) {
+      found <- c(found, rep(loc, count))
+    }
+  }
+  return(found)
+}
+```
+
+## Extract Locations from Text
+
+```{r location-extraction}
+# Apply to each chapter
+location_data <- data %>%
+  rowwise() %>%
+  mutate(locations_found = list(find_locations(text, major_locations))) %>%
+  ungroup()
+
+# Calculate location frequencies
+location_freq <- location_data %>%
+  select(chapter, locations_found) %>%
+  unnest(locations_found) %>%
+  count(locations_found, name = "mentions") %>%
+  arrange(desc(mentions))
+
+# Display all 15 locations
+kable_pdf(location_freq,
+      caption = "Frequency of All Major Locations",
+      col.names = c("Location", "Total Mentions"))
+```
+
+## Location Distribution Visualization
+
+```{r location-distribution, fig.cap="All 15 Major Locations Across Chapters", fig.height=6}
+# Prepare data for visualization
+location_chapter <- location_data %>%
+  select(chapter, locations_found) %>%
+  unnest(locations_found) %>%
+  count(chapter, locations_found)
+
+# Create complete grid to show all locations
+complete_grid <- expand.grid(
+  chapter = unique(location_chapter$chapter),
+  locations_found = major_locations
+)
+
+location_chapter_complete <- complete_grid %>%
+  left_join(location_chapter, by = c("chapter", "locations_found")) %>%
+  replace_na(list(n = 0))
+
+# Visualize all 15 locations
+ggplot(location_chapter_complete, aes(x = chapter, y = locations_found, size = n)) +
+  geom_point(aes(alpha = n > 0), color = "darkblue") +
+  scale_size_continuous(range = c(0.5, 10), name = "Mentions", 
+                        breaks = c(0, 5, 10, 15, 20)) +
+  scale_alpha_manual(values = c("TRUE" = 0.8, "FALSE" = 0.1), guide = "none") +
+  labs(x = "Chapter", y = "Location", 
+       title = "All 15 Major Locations Across Chapters",
+       subtitle = "Size indicates frequency; faded points show chapters without mentions") +
+  theme(axis.text.y = element_text(size = 9))
+```
+
+# Step 3: Sentiment Analysis Setup
+
+## Dictionary Selection and Comparison
+
+```{r dictionary-comparison}
+# Load different sentiment dictionaries
+afinn <- get_sentiments("afinn")
+bing <- get_sentiments("bing")
+nrc <- get_sentiments("nrc")
+
+# Calculate coverage for each dictionary
+tokens <- data %>%
+  unnest_tokens(word, text) %>%
+  select(word) %>%
+  distinct()
+
+coverage_comparison <- tibble(
+  Dictionary = c("AFINN", "Bing", "NRC"),
+  Total_Words = c(nrow(afinn), nrow(bing), nrow(nrc)),
+  Matched_Words = c(
+    sum(tokens$word %in% afinn$word),
+    sum(tokens$word %in% bing$word),
+    sum(tokens$word %in% nrc$word)
+  ),
+  Coverage_Percent = round(100 * Matched_Words / nrow(tokens), 2)
+)
+
+kable_pdf(coverage_comparison,
+      caption = "Sentiment Dictionary Coverage Comparison",
+      col.names = c("Dictionary", "Dictionary Size", "Matched Words", "Coverage \\%"))
+```
+
+Based on the coverage analysis, we proceed with AFINN as it provides good coverage and numerical sentiment scores.
+
+# Step 4: Chapter-Level Sentiment Analysis
+
+```{r chapter-sentiment, fig.cap="Chapter-Level Sentiment Throughout the Journey"}
+# Calculate chapter-level sentiment
+chapter_sentiment <- data %>%
+  unnest_tokens(word, text) %>%
+  inner_join(afinn, by = "word") %>%
+  group_by(chapter) %>%
+  summarize(
+    sentiment_score = mean(value),
+    sentiment_sd = sd(value),
+    n_sentiment_words = n()
+  ) %>%
+  ungroup()
+
+# Add smoothed sentiment for trend analysis
+chapter_sentiment <- chapter_sentiment %>%
+  mutate(smoothed_sentiment = zoo::rollmean(sentiment_score, k = 3, fill = NA))
+
+# Visualize chapter sentiment
+ggplot(chapter_sentiment, aes(x = chapter)) +
+  geom_ribbon(aes(ymin = sentiment_score - sentiment_sd/2,
+                  ymax = sentiment_score + sentiment_sd/2),
+              alpha = 0.2, fill = "blue") +
+  geom_line(aes(y = sentiment_score), color = "darkblue", size = 1) +
+  geom_point(aes(y = sentiment_score), color = "darkblue", size = 2) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.5) +
+  labs(x = "Chapter", y = "Average Sentiment Score",
+       title = "Chapter-Level Sentiment Throughout the Journey",
+       subtitle = "Shaded area represents ±0.5 standard deviation") +
+  annotate("text", x = 25, y = 0.05, label = "Neutral", alpha = 0.5)
+```
+
+# Step 5: Location-Based Sentiment Analysis
+
+## Methodology: Direct vs Context Analysis
+
+```{r location-sentiment-functions}
+# Function to extract sentences containing locations with context
+extract_location_context <- function(text, location) {
+  # Split into sentences
+  sentences <- unlist(str_split(text, "(?<=[.!?])\\s+"))
+  
+  # Find sentences containing the location
+  location_sentences <- sentences[str_detect(sentences, 
+                                           regex(paste0("\\b", location, "\\b"), 
+                                                ignore_case = TRUE))]
+  
+  # Also get context: one sentence before and after
+  all_indices <- which(str_detect(sentences, 
+                                regex(paste0("\\b", location, "\\b"), 
+                                     ignore_case = TRUE)))
+  
+  context_indices <- unique(unlist(lapply(all_indices, function(i) {
+    c(max(1, i-1), i, min(length(sentences), i+1))
+  })))
+  
+  context_sentences <- sentences[context_indices]
+  
+  return(list(
+    direct_sentences = paste(location_sentences, collapse = " "),
+    context_sentences = paste(context_sentences, collapse = " ")
+  ))
+}
+```
+
+## Calculate Location Sentiments
+
+```{r location-sentiment-calculation}
+# Alternative approach using tidyverse (more efficient)
+location_sentiments_tidy <- map_df(major_locations, function(loc) {
+  # Get all chapters mentioning this location
+  loc_data <- data %>%
+    filter(str_detect(text, regex(paste0("\\b", loc, "\\b"), ignore_case = TRUE))) %>%
+    mutate(
+      chapter_id = chapter,
+      location = loc
+    )
+  
+  if (nrow(loc_data) == 0) return(NULL)
+  
+  # Extract contexts for all chapters at once
+  contexts <- loc_data %>%
+    rowwise() %>%
+    mutate(
+      direct_sent = extract_location_context(text, loc)$direct_sentences,
+      context_sent = extract_location_context(text, loc)$context_sentences
+    ) %>%
+    ungroup()
+  
+  # Calculate direct sentiment
+  direct_sentiment <- contexts %>%
+    filter(nchar(direct_sent) > 0) %>%
+    unnest_tokens(word, direct_sent) %>%
+    inner_join(afinn, by = "word") %>%
+    summarize(
+      mean_sentiment_direct = mean(value),
+      n_words_direct = n()
+    )
+  
+  # Calculate context sentiment
+  context_sentiment <- contexts %>%
+    filter(nchar(context_sent) > 0) %>%
+    unnest_tokens(word, context_sent) %>%
+    inner_join(afinn, by = "word") %>%
+    summarize(
+      mean_sentiment_context = mean(value),
+      n_words_context = n()
+    )
+  
+  # Combine results
+  tibble(
+    Location = loc,
+    Chapters_Mentioned = n_distinct(loc_data$chapter),
+    Direct_Sentiment = ifelse(nrow(direct_sentiment) > 0 && direct_sentiment$n_words_direct > 0,
+                            direct_sentiment$mean_sentiment_direct, NA),
+    Direct_Words = ifelse(nrow(direct_sentiment) > 0, 
+                        direct_sentiment$n_words_direct, 0),
+    Context_Sentiment = ifelse(nrow(context_sentiment) > 0 && context_sentiment$n_words_context > 0,
+                             context_sentiment$mean_sentiment_context, NA),
+    Context_Words = ifelse(nrow(context_sentiment) > 0, 
+                         context_sentiment$n_words_context, 0)
+  )
+})
+
+# Display results - simplified for PDF
+location_sentiments_display <- location_sentiments_tidy %>% 
+  arrange(desc(Direct_Sentiment)) %>%
+  filter(!is.na(Direct_Sentiment)) %>%
+  select(Location, Direct_Sentiment, Context_Sentiment, Chapters_Mentioned)
+
+kable_pdf(location_sentiments_display,
+      caption = "Location Sentiment Analysis: Direct vs Context",
+      digits = 3,
+      col.names = c("Location", "Direct", "Context", "Chapters"))
+```
+
+# Step 6: Emotional Geography Visualization
+
+```{r emotional-geography-heatmap, fig.cap="Emotional Geography: All 15 Locations", fig.height=6}
+# Create comprehensive heatmap data
+heatmap_data <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(chapter, locations_found) %>%
+  summarize(
+    chapter_sentiment = mean(sentiment_score),
+    n = n(),
+    .groups = "drop"
+  )
+
+# Ensure all locations are represented
+all_chapters <- unique(data$chapter)
+complete_heatmap <- expand.grid(
+  chapter = all_chapters,
+  locations_found = major_locations
+) %>%
+  left_join(heatmap_data, by = c("chapter", "locations_found")) %>%
+  left_join(chapter_sentiment %>% select(chapter, sentiment_score), by = "chapter") %>%
+  mutate(
+    chapter_sentiment = ifelse(is.na(chapter_sentiment), sentiment_score, chapter_sentiment),
+    n = ifelse(is.na(n), 0, n)
+  )
+
+# Order locations by total mentions
+location_order <- location_freq$locations_found
+
+# Create heatmap
+ggplot(complete_heatmap, aes(x = chapter, y = factor(locations_found, levels = rev(location_order)))) +
+  geom_tile(aes(fill = chapter_sentiment, alpha = n > 0), color = "white", size = 0.1) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "green",
+                       midpoint = 0, name = "Sentiment") +
+  scale_alpha_manual(values = c("TRUE" = 1, "FALSE" = 0.1), guide = "none") +
+  labs(x = "Chapter", y = "Location",
+       title = "Emotional Geography: All 15 Locations Across the Journey") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 8))
+```
+
+# Step 7: Journey Progression Analysis
+
+```{r journey-progression, fig.cap="Phileas Fogg's Emotional Journey Arc", fig.height=6}
+# Create journey timeline
+journey_timeline <- data.frame(
+  chapter = 1:37,
+  cumulative_day = cumsum(c(1, rep(2.16, 36)))  # Approximate 80 days / 37 chapters
+)
+
+# Map locations to travel order
+location_order_journey <- c("London", "Paris", "Turin", "Brindisi", "Suez", 
+                           "Aden", "Bombay", "Calcutta", "Singapore", 
+                           "Hong Kong", "Shanghai", "Yokohama", 
+                           "San Francisco", "New York", "Liverpool")
+
+# Assign primary location to each chapter
+primary_location <- location_data %>%
+  unnest(locations_found) %>%
+  count(chapter, locations_found) %>%
+  group_by(chapter) %>%
+  slice_max(n, n = 1) %>%
+  ungroup() %>%
+  mutate(
+    locations_found = factor(locations_found, levels = location_order_journey),
+    location_index = as.numeric(locations_found)
+  )
+
+journey_progress <- journey_timeline %>%
+  left_join(primary_location, by = "chapter") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  fill(locations_found, location_index, .direction = "down")
+
+# Create journey arc visualization
+ggplot(journey_progress, aes(x = cumulative_day, y = location_index)) +
+  geom_line(color = "gray50", size = 1) +
+  geom_point(aes(color = sentiment_score, size = n), alpha = 0.8) +
+  scale_color_gradient2(low = "darkred", mid = "white", high = "darkgreen", 
+                        midpoint = 0, name = "Sentiment") +
+  scale_size_continuous(range = c(3, 8), name = "Mentions") +
+  scale_y_continuous(breaks = 1:15, labels = location_order_journey) +
+  labs(x = "Approximate Day of Journey", y = "Location",
+       title = "Phileas Fogg's Emotional Journey Arc") +
+  theme_minimal() +
+  theme(panel.grid.minor = element_blank())
+```
+
+# Step 8: Continental Analysis
+
+```{r continental-analysis, fig.cap="Emotional Tone Across Continents"}
+# Group locations by continent
+continent_mapping <- data.frame(
+  locations_found = major_locations,
+  continent = c("Europe", "Europe", "Europe", "Europe", "Africa", "Africa",
+                "Asia", "Asia", "Asia", "Asia", "Asia", "Asia",
+                "Americas", "Americas", "Europe"),
+  stringsAsFactors = FALSE
+)
+
+continental_sentiment <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(continent_mapping, by = "locations_found") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(continent, chapter) %>%
+  summarize(
+    avg_sentiment = mean(sentiment_score, na.rm = TRUE),
+    locations_mentioned = n_distinct(locations_found),
+    .groups = "drop"
+  )
+
+# Box plot of sentiment by continent
+ggplot(continental_sentiment, aes(x = continent, y = avg_sentiment, fill = continent)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_jitter(width = 0.2, alpha = 0.3) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(x = "Continent", y = "Average Sentiment Score",
+       title = "Emotional Tone Across Continents") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Step 9: Character Analysis
+
+```{r character-analysis, fig.cap="Sentiment Associated with Character Appearances"}
+# Identify main characters
+main_characters <- c("Fogg", "Passepartout", "Aouda", "Fix", "Stuart")
+
+# Extract character mentions
+character_mentions <- data %>%
+  rowwise() %>%
+  mutate(
+    characters_present = list(main_characters[sapply(main_characters, 
+                                                    function(char) str_detect(text, char))])
+  ) %>%
+  ungroup()
+
+# Analyze sentiment when different characters are present
+character_sentiment <- character_mentions %>%
+  unnest(characters_present) %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(characters_present) %>%
+  summarize(
+    avg_sentiment = mean(sentiment_score, na.rm = TRUE),
+    se_sentiment = sd(sentiment_score, na.rm = TRUE) / sqrt(n()),
+    appearances = n(),
+    .groups = "drop"
+  )
+
+# Create character sentiment plot
+ggplot(character_sentiment, aes(x = reorder(characters_present, avg_sentiment), 
+                                y = avg_sentiment)) +
+  geom_col(aes(fill = avg_sentiment), alpha = 0.8) +
+  geom_errorbar(aes(ymin = avg_sentiment - se_sentiment, 
+                    ymax = avg_sentiment + se_sentiment),
+                width = 0.2) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "green", midpoint = 0) +
+  coord_flip() +
+  labs(x = "Character", y = "Average Sentiment Score",
+       title = "Sentiment Associated with Character Appearances") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Step 10: Summary and Key Findings
+
+```{r journey-summary}
+journey_summary <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(continent_mapping, by = "locations_found") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(locations_found, continent) %>%
+  summarize(
+    First_Chapter = min(chapter),
+    Last_Chapter = max(chapter),
+    Total_Mentions = n(),
+    Avg_Sentiment = round(mean(sentiment_score, na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  arrange(First_Chapter) %>%
+  select(locations_found, continent, Total_Mentions, Avg_Sentiment)
+
+kable_pdf(journey_summary,
+      caption = "Location Analysis Summary",
+      col.names = c("Location", "Continent", "Mentions", "Avg Sentiment"))
+```
+
+```{r dashboard}
+# Calculate key metrics
+dashboard_metrics <- list(
+  total_locations = length(major_locations),
+  total_sentiment_words = sum(chapter_sentiment$n_sentiment_words),
+  overall_sentiment = mean(chapter_sentiment$sentiment_score),
+  sentiment_trend = cor(chapter_sentiment$chapter, chapter_sentiment$sentiment_score)
+)
+
+# Create summary table
+dashboard_df <- data.frame(
+  Metric = c("Total Locations Analyzed", 
+             "Sentiment Words Identified", 
+             "Overall Journey Sentiment", 
+             "Sentiment Trend (correlation)"),
+  Value = c(dashboard_metrics$total_locations,
+            dashboard_metrics$total_sentiment_words,
+            round(dashboard_metrics$overall_sentiment, 3),
+            round(dashboard_metrics$sentiment_trend, 3))
+)
+
+kable_pdf(dashboard_df,
+      caption = "Key Findings Dashboard",
+      col.names = c("Metric", "Value"))
+```
+
+
+
+
+
