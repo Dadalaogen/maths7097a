@@ -1,0 +1,1477 @@
+---
+title: "Emotional Geography in 'Around the World in 80 Days': A Computational Analysis"
+author: "Name"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    fig_caption: true
+    keep_tex: false
+    latex_engine: pdflatex
+header-includes:
+  - \usepackage{longtable}
+  - \usepackage{booktabs}
+  - \usepackage{array}
+  - \usepackage{multirow}
+  - \usepackage{float}
+  - \usepackage[table]{xcolor}
+  - \definecolor{darkgreen}{rgb}{0,0.5,0}
+  - \definecolor{darkred}{rgb}{0.5,0,0}
+  - \definecolor{lightgreen}{rgb}{0.9,1,0.9}
+  - \definecolor{lightcoral}{rgb}{0.94,0.5,0.5}
+  - \definecolor{lightgray}{rgb}{0.9,0.9,0.9}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,  # Hide code in PDF
+  warning = FALSE,
+  message = FALSE,
+  fig.align = 'center',
+  fig.width = 8,
+  fig.height = 5,
+  fig.pos = 'H',
+  cache = TRUE
+)
+
+# Function to handle kable styling for PDF
+kable_pdf <- function(x, ...) {
+  kable(x, ..., format = "latex", booktabs = TRUE) %>%
+    kable_styling(latex_options = c("hold_position", "scale_down"))
+}
+```
+
+
+
+# Step 1: Setup and Data Loading
+
+```{r libraries}
+# Load all required libraries
+library(tidyverse)
+library(tidytext)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+library(textdata)
+library(ggcorrplot)
+library(zoo)
+
+# Set theme for all plots
+theme_set(theme_minimal())
+```
+
+```{r data-loading}
+# Load the novel data
+data <- read.csv("around_world_80_days.csv")
+data <- data %>% select(-X)
+
+# Add text metrics
+data <- data %>%
+  mutate(
+    text_length = nchar(text),
+    word_count = str_count(text, "\\S+")
+  )
+
+# Summary statistics
+summary_stats <- data %>%
+  summarize(
+    total_chapters = n(),
+    avg_words_per_chapter = mean(word_count),
+    sd_words = sd(word_count),
+    total_words = sum(word_count)
+  )
+
+kable_pdf(summary_stats,
+      caption = "Summary Statistics of the Novel",
+      digits = 0)
+```
+
+## Chapter Length Distribution
+
+```{r chapter-length, fig.cap="Chapter Length Distribution"}
+ggplot(data, aes(x = chapter, y = word_count)) +
+  geom_col(fill = "steelblue", alpha = 0.8) +
+  geom_hline(yintercept = mean(data$word_count), 
+             linetype = "dashed", color = "red", alpha = 0.7) +
+  labs(x = "Chapter", y = "Number of Words",
+       title = "Chapter Length Distribution",
+       subtitle = "Red line indicates average chapter length") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+# Step 2: Location Extraction and Analysis
+
+## Define Major Locations
+
+```{r locations-setup}
+# Define all 15 major locations based on the novel's route
+major_locations <- c(
+  "London", "Paris", "Turin", "Brindisi", "Suez", "Aden",
+  "Bombay", "Calcutta", "Singapore", "Hong Kong",
+  "Shanghai", "Yokohama", "San Francisco", "New York", "Liverpool"
+)
+
+# Improved location finding function with word boundaries
+find_locations <- function(text, location_list) {
+  found <- c()
+  for (loc in location_list) {
+    # Use word boundaries to avoid partial matches
+    pattern <- paste0("\\b", loc, "\\b")
+    count <- str_count(text, regex(pattern, ignore_case = TRUE))
+    if (count > 0) {
+      found <- c(found, rep(loc, count))
+    }
+  }
+  return(found)
+}
+```
+
+## Extract Locations from Text
+
+```{r location-extraction}
+# Apply to each chapter
+location_data <- data %>%
+  rowwise() %>%
+  mutate(locations_found = list(find_locations(text, major_locations))) %>%
+  ungroup()
+
+# Calculate location frequencies
+location_freq <- location_data %>%
+  select(chapter, locations_found) %>%
+  unnest(locations_found) %>%
+  count(locations_found, name = "mentions") %>%
+  arrange(desc(mentions))
+
+# Display all 15 locations
+kable_pdf(location_freq,
+      caption = "Frequency of All Major Locations",
+      col.names = c("Location", "Total Mentions"))
+```
+
+## Location Distribution Visualization
+
+```{r location-distribution, fig.cap="All 15 Major Locations Across Chapters", fig.height=6}
+# Prepare data for visualization
+location_chapter <- location_data %>%
+  select(chapter, locations_found) %>%
+  unnest(locations_found) %>%
+  count(chapter, locations_found)
+
+# Create complete grid to show all locations
+complete_grid <- expand.grid(
+  chapter = unique(location_chapter$chapter),
+  locations_found = major_locations
+)
+
+location_chapter_complete <- complete_grid %>%
+  left_join(location_chapter, by = c("chapter", "locations_found")) %>%
+  replace_na(list(n = 0))
+
+# Visualize all 15 locations
+ggplot(location_chapter_complete, aes(x = chapter, y = locations_found, size = n)) +
+  geom_point(aes(alpha = n > 0), color = "darkblue") +
+  scale_size_continuous(range = c(0.5, 10), name = "Mentions", 
+                        breaks = c(0, 5, 10, 15, 20)) +
+  scale_alpha_manual(values = c("TRUE" = 0.8, "FALSE" = 0.1), guide = "none") +
+  labs(x = "Chapter", y = "Location", 
+       title = "All 15 Major Locations Across Chapters",
+       subtitle = "Size indicates frequency; faded points show chapters without mentions") +
+  theme(axis.text.y = element_text(size = 9))
+```
+
+# Step 3: Sentiment Analysis Setup
+
+## Dictionary Selection and Comparison
+
+```{r dictionary-comparison}
+# Load different sentiment dictionaries
+afinn <- get_sentiments("afinn")
+bing <- get_sentiments("bing")
+nrc <- get_sentiments("nrc")
+
+# Calculate coverage for each dictionary
+tokens <- data %>%
+  unnest_tokens(word, text) %>%
+  select(word) %>%
+  distinct()
+
+coverage_comparison <- tibble(
+  Dictionary = c("AFINN", "Bing", "NRC"),
+  Total_Words = c(nrow(afinn), nrow(bing), nrow(nrc)),
+  Matched_Words = c(
+    sum(tokens$word %in% afinn$word),
+    sum(tokens$word %in% bing$word),
+    sum(tokens$word %in% nrc$word)
+  ),
+  Coverage_Percent = round(100 * Matched_Words / nrow(tokens), 2)
+)
+
+kable_pdf(coverage_comparison,
+      caption = "Sentiment Dictionary Coverage Comparison",
+      col.names = c("Dictionary", "Dictionary Size", "Matched Words", "Coverage \\%"))
+```
+
+Based on the coverage analysis, we proceed with AFINN as it provides good coverage and numerical sentiment scores.
+
+# Step 4: Chapter-Level Sentiment Analysis
+
+```{r chapter-sentiment, fig.cap="Chapter-Level Sentiment Throughout the Journey"}
+# Calculate chapter-level sentiment
+chapter_sentiment <- data %>%
+  unnest_tokens(word, text) %>%
+  inner_join(afinn, by = "word") %>%
+  group_by(chapter) %>%
+  summarize(
+    sentiment_score = mean(value),
+    sentiment_sd = sd(value),
+    n_sentiment_words = n()
+  ) %>%
+  ungroup()
+
+# Add smoothed sentiment for trend analysis
+chapter_sentiment <- chapter_sentiment %>%
+  mutate(smoothed_sentiment = zoo::rollmean(sentiment_score, k = 3, fill = NA))
+
+# Visualize chapter sentiment
+ggplot(chapter_sentiment, aes(x = chapter)) +
+  geom_ribbon(aes(ymin = sentiment_score - sentiment_sd/2,
+                  ymax = sentiment_score + sentiment_sd/2),
+              alpha = 0.2, fill = "blue") +
+  geom_line(aes(y = sentiment_score), color = "darkblue", size = 1) +
+  geom_point(aes(y = sentiment_score), color = "darkblue", size = 2) +
+  geom_hline(yintercept = 0, linetype = "dashed", alpha = 0.5) +
+  labs(x = "Chapter", y = "Average Sentiment Score",
+       title = "Chapter-Level Sentiment Throughout the Journey",
+       subtitle = "Shaded area represents ±0.5 standard deviation") +
+  annotate("text", x = 25, y = 0.05, label = "Neutral", alpha = 0.5)
+```
+
+# Step 5: Location-Based Sentiment Analysis
+
+## Methodology: Direct vs Context Analysis
+
+```{r location-sentiment-functions}
+# Function to extract sentences containing locations with context
+extract_location_context <- function(text, location) {
+  # Split into sentences
+  sentences <- unlist(str_split(text, "(?<=[.!?])\\s+"))
+  
+  # Find sentences containing the location
+  location_sentences <- sentences[str_detect(sentences, 
+                                           regex(paste0("\\b", location, "\\b"), 
+                                                ignore_case = TRUE))]
+  
+  # Also get context: one sentence before and after
+  all_indices <- which(str_detect(sentences, 
+                                regex(paste0("\\b", location, "\\b"), 
+                                     ignore_case = TRUE)))
+  
+  context_indices <- unique(unlist(lapply(all_indices, function(i) {
+    c(max(1, i-1), i, min(length(sentences), i+1))
+  })))
+  
+  context_sentences <- sentences[context_indices]
+  
+  return(list(
+    direct_sentences = paste(location_sentences, collapse = " "),
+    context_sentences = paste(context_sentences, collapse = " ")
+  ))
+}
+```
+
+## Calculate Location Sentiments
+
+```{r location-sentiment-calculation}
+# Alternative approach using tidyverse (more efficient)
+location_sentiments_tidy <- map_df(major_locations, function(loc) {
+  # Get all chapters mentioning this location
+  loc_data <- data %>%
+    filter(str_detect(text, regex(paste0("\\b", loc, "\\b"), ignore_case = TRUE))) %>%
+    mutate(
+      chapter_id = chapter,
+      location = loc
+    )
+  
+  if (nrow(loc_data) == 0) return(NULL)
+  
+  # Extract contexts for all chapters at once
+  contexts <- loc_data %>%
+    rowwise() %>%
+    mutate(
+      direct_sent = extract_location_context(text, loc)$direct_sentences,
+      context_sent = extract_location_context(text, loc)$context_sentences
+    ) %>%
+    ungroup()
+  
+  # Calculate direct sentiment
+  direct_sentiment <- contexts %>%
+    filter(nchar(direct_sent) > 0) %>%
+    unnest_tokens(word, direct_sent) %>%
+    inner_join(afinn, by = "word") %>%
+    summarize(
+      mean_sentiment_direct = mean(value),
+      n_words_direct = n()
+    )
+  
+  # Calculate context sentiment
+  context_sentiment <- contexts %>%
+    filter(nchar(context_sent) > 0) %>%
+    unnest_tokens(word, context_sent) %>%
+    inner_join(afinn, by = "word") %>%
+    summarize(
+      mean_sentiment_context = mean(value),
+      n_words_context = n()
+    )
+  
+  # Combine results
+  tibble(
+    Location = loc,
+    Chapters_Mentioned = n_distinct(loc_data$chapter),
+    Direct_Sentiment = ifelse(nrow(direct_sentiment) > 0 && direct_sentiment$n_words_direct > 0,
+                            direct_sentiment$mean_sentiment_direct, NA),
+    Direct_Words = ifelse(nrow(direct_sentiment) > 0, 
+                        direct_sentiment$n_words_direct, 0),
+    Context_Sentiment = ifelse(nrow(context_sentiment) > 0 && context_sentiment$n_words_context > 0,
+                             context_sentiment$mean_sentiment_context, NA),
+    Context_Words = ifelse(nrow(context_sentiment) > 0, 
+                         context_sentiment$n_words_context, 0)
+  )
+})
+
+# Display results - simplified for PDF
+location_sentiments_display <- location_sentiments_tidy %>% 
+  arrange(desc(Direct_Sentiment)) %>%
+  filter(!is.na(Direct_Sentiment)) %>%
+  select(Location, Direct_Sentiment, Context_Sentiment, Chapters_Mentioned)
+
+kable_pdf(location_sentiments_display,
+      caption = "Location Sentiment Analysis: Direct vs Context",
+      digits = 3,
+      col.names = c("Location", "Direct", "Context", "Chapters"))
+```
+
+# Step 6: Emotional Geography Visualization
+
+```{r emotional-geography-heatmap, fig.cap="Emotional Geography: All 15 Locations", fig.height=6}
+# Create comprehensive heatmap data
+heatmap_data <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(chapter, locations_found) %>%
+  summarize(
+    chapter_sentiment = mean(sentiment_score),
+    n = n(),
+    .groups = "drop"
+  )
+
+# Ensure all locations are represented
+all_chapters <- unique(data$chapter)
+complete_heatmap <- expand.grid(
+  chapter = all_chapters,
+  locations_found = major_locations
+) %>%
+  left_join(heatmap_data, by = c("chapter", "locations_found")) %>%
+  left_join(chapter_sentiment %>% select(chapter, sentiment_score), by = "chapter") %>%
+  mutate(
+    chapter_sentiment = ifelse(is.na(chapter_sentiment), sentiment_score, chapter_sentiment),
+    n = ifelse(is.na(n), 0, n)
+  )
+
+# Order locations by total mentions
+location_order <- location_freq$locations_found
+
+# Create heatmap
+ggplot(complete_heatmap, aes(x = chapter, y = factor(locations_found, levels = rev(location_order)))) +
+  geom_tile(aes(fill = chapter_sentiment, alpha = n > 0), color = "white", size = 0.1) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "green",
+                       midpoint = 0, name = "Sentiment") +
+  scale_alpha_manual(values = c("TRUE" = 1, "FALSE" = 0.1), guide = "none") +
+  labs(x = "Chapter", y = "Location",
+       title = "Emotional Geography: All 15 Locations Across the Journey") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.text.y = element_text(size = 8))
+```
+
+# Step 7: Journey Progression Analysis
+
+```{r journey-progression, fig.cap="Phileas Fogg's Emotional Journey Arc", fig.height=6}
+# Create journey timeline
+journey_timeline <- data.frame(
+  chapter = 1:37,
+  cumulative_day = cumsum(c(1, rep(2.16, 36)))  # Approximate 80 days / 37 chapters
+)
+
+# Map locations to travel order
+location_order_journey <- c("London", "Paris", "Turin", "Brindisi", "Suez", 
+                           "Aden", "Bombay", "Calcutta", "Singapore", 
+                           "Hong Kong", "Shanghai", "Yokohama", 
+                           "San Francisco", "New York", "Liverpool")
+
+# Assign primary location to each chapter
+primary_location <- location_data %>%
+  unnest(locations_found) %>%
+  count(chapter, locations_found) %>%
+  group_by(chapter) %>%
+  slice_max(n, n = 1) %>%
+  ungroup() %>%
+  mutate(
+    locations_found = factor(locations_found, levels = location_order_journey),
+    location_index = as.numeric(locations_found)
+  )
+
+journey_progress <- journey_timeline %>%
+  left_join(primary_location, by = "chapter") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  fill(locations_found, location_index, .direction = "down")
+
+# Create journey arc visualization
+ggplot(journey_progress, aes(x = cumulative_day, y = location_index)) +
+  geom_line(color = "gray50", size = 1) +
+  geom_point(aes(color = sentiment_score, size = n), alpha = 0.8) +
+  scale_color_gradient2(low = "darkred", mid = "white", high = "darkgreen", 
+                        midpoint = 0, name = "Sentiment") +
+  scale_size_continuous(range = c(3, 8), name = "Mentions") +
+  scale_y_continuous(breaks = 1:15, labels = location_order_journey) +
+  labs(x = "Approximate Day of Journey", y = "Location",
+       title = "Phileas Fogg's Emotional Journey Arc") +
+  theme_minimal() +
+  theme(panel.grid.minor = element_blank())
+```
+
+# Step 8: Continental Analysis
+
+```{r continental-analysis, fig.cap="Emotional Tone Across Continents"}
+# Group locations by continent
+continent_mapping <- data.frame(
+  locations_found = major_locations,
+  continent = c("Europe", "Europe", "Europe", "Europe", "Africa", "Africa",
+                "Asia", "Asia", "Asia", "Asia", "Asia", "Asia",
+                "Americas", "Americas", "Europe"),
+  stringsAsFactors = FALSE
+)
+
+continental_sentiment <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(continent_mapping, by = "locations_found") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(continent, chapter) %>%
+  summarize(
+    avg_sentiment = mean(sentiment_score, na.rm = TRUE),
+    locations_mentioned = n_distinct(locations_found),
+    .groups = "drop"
+  )
+
+# Box plot of sentiment by continent
+ggplot(continental_sentiment, aes(x = continent, y = avg_sentiment, fill = continent)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_jitter(width = 0.2, alpha = 0.3) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(x = "Continent", y = "Average Sentiment Score",
+       title = "Emotional Tone Across Continents") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Step 9: Character Analysis
+
+```{r character-analysis, fig.cap="Sentiment Associated with Character Appearances"}
+# Identify main characters
+main_characters <- c("Fogg", "Passepartout", "Aouda", "Fix", "Stuart")
+
+# Extract character mentions
+character_mentions <- data %>%
+  rowwise() %>%
+  mutate(
+    characters_present = list(main_characters[sapply(main_characters, 
+                                                    function(char) str_detect(text, char))])
+  ) %>%
+  ungroup()
+
+# Analyze sentiment when different characters are present
+character_sentiment <- character_mentions %>%
+  unnest(characters_present) %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(characters_present) %>%
+  summarize(
+    avg_sentiment = mean(sentiment_score, na.rm = TRUE),
+    se_sentiment = sd(sentiment_score, na.rm = TRUE) / sqrt(n()),
+    appearances = n(),
+    .groups = "drop"
+  )
+
+# Create character sentiment plot
+ggplot(character_sentiment, aes(x = reorder(characters_present, avg_sentiment), 
+                                y = avg_sentiment)) +
+  geom_col(aes(fill = avg_sentiment), alpha = 0.8) +
+  geom_errorbar(aes(ymin = avg_sentiment - se_sentiment, 
+                    ymax = avg_sentiment + se_sentiment),
+                width = 0.2) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "green", midpoint = 0) +
+  coord_flip() +
+  labs(x = "Character", y = "Average Sentiment Score",
+       title = "Sentiment Associated with Character Appearances") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+# Step 10: Summary and Key Findings
+
+```{r journey-summary}
+journey_summary <- location_data %>%
+  unnest(locations_found) %>%
+  left_join(continent_mapping, by = "locations_found") %>%
+  left_join(chapter_sentiment, by = "chapter") %>%
+  group_by(locations_found, continent) %>%
+  summarize(
+    First_Chapter = min(chapter),
+    Last_Chapter = max(chapter),
+    Total_Mentions = n(),
+    Avg_Sentiment = round(mean(sentiment_score, na.rm = TRUE), 3),
+    .groups = "drop"
+  ) %>%
+  arrange(First_Chapter) %>%
+  select(locations_found, continent, Total_Mentions, Avg_Sentiment)
+
+kable_pdf(journey_summary,
+      caption = "Location Analysis Summary",
+      col.names = c("Location", "Continent", "Mentions", "Avg Sentiment"))
+```
+
+```{r dashboard}
+# Calculate key metrics
+dashboard_metrics <- list(
+  total_locations = length(major_locations),
+  total_sentiment_words = sum(chapter_sentiment$n_sentiment_words),
+  overall_sentiment = mean(chapter_sentiment$sentiment_score),
+  sentiment_trend = cor(chapter_sentiment$chapter, chapter_sentiment$sentiment_score)
+)
+
+# Create summary table
+dashboard_df <- data.frame(
+  Metric = c("Total Locations Analyzed", 
+             "Sentiment Words Identified", 
+             "Overall Journey Sentiment", 
+             "Sentiment Trend (correlation)"),
+  Value = c(dashboard_metrics$total_locations,
+            dashboard_metrics$total_sentiment_words,
+            round(dashboard_metrics$overall_sentiment, 3),
+            round(dashboard_metrics$sentiment_trend, 3))
+)
+
+kable_pdf(dashboard_df,
+      caption = "Key Findings Dashboard",
+      col.names = c("Metric", "Value"))
+```
+
+```{r}
+# Clear explanation and demonstration of Direct vs Context sentiment methodology
+
+demonstrate_sentiment_methods <- function(sample_text, location) {
+  sentences <- unlist(str_split(sample_text, "(?<=[.!?])\\s+"))
+  
+  # Method 1: Direct sentiment - only sentences containing the location
+  direct_sentences <- sentences[str_detect(sentences, 
+                                         regex(paste0("\\b", location, "\\b"), 
+                                              ignore_case = TRUE))]
+  
+  # Method 2: Context sentiment - location sentences plus surrounding context
+  location_indices <- which(str_detect(sentences, 
+                                     regex(paste0("\\b", location, "\\b"), 
+                                          ignore_case = TRUE)))
+  
+  context_indices <- unique(unlist(lapply(location_indices, function(i) {
+    c(max(1, i-1), i, min(length(sentences), i+1))
+  })))
+  
+  context_sentences <- sentences[context_indices]
+  
+  return(list(
+    all_sentences = sentences,
+    direct_sentences = direct_sentences,
+    context_sentences = context_sentences,
+    explanation = paste(
+      "Direct: Only sentences mentioning", location, "\n",
+      "Context: Location sentences plus 1 sentence before/after for context"
+    )
+  ))
+}
+
+# Example demonstration with sample text
+sample_chapter <- data$text[5]  # Use chapter 5 as example
+demo_result <- demonstrate_sentiment_methods(sample_chapter, "London")
+
+cat("METHODOLOGY EXPLANATION:\n")
+cat(demo_result$explanation)
+cat("\n\nDIRECT SENTENCES (", length(demo_result$direct_sentences), " sentences):\n")
+if(length(demo_result$direct_sentences) > 0) {
+  cat(paste(demo_result$direct_sentences[1:min(2, length(demo_result$direct_sentences))], 
+            collapse = "\n\n"))
+}
+
+cat("\n\nCONTEXT SENTENCES (", length(demo_result$context_sentences), " sentences):\n")
+if(length(demo_result$context_sentences) > 0) {
+  cat(paste(demo_result$context_sentences[1:min(3, length(demo_result$context_sentences))], 
+            collapse = "\n\n"))
+}
+```
+
+```{r}
+# Improved function for calculating both direct and context sentiment
+calculate_location_sentiment_detailed <- function(text_data, location) {
+  
+  # Find chapters containing the location
+  relevant_chapters <- text_data %>%
+    filter(str_detect(text, regex(paste0("\\b", location, "\\b"), ignore_case = TRUE)))
+  
+  if (nrow(relevant_chapters) == 0) {
+    return(data.frame(
+      location = location,
+      direct_sentiment = NA,
+      context_sentiment = NA,
+      direct_words = 0,
+      context_words = 0,
+      chapters_mentioned = 0
+    ))
+  }
+  
+  # Process each chapter
+  sentiment_results <- relevant_chapters %>%
+    rowwise() %>%
+    mutate(
+      # Extract sentences
+      sentences = list(unlist(str_split(text, "(?<=[.!?])\\s+"))),
+      
+      # Direct sentences (only those mentioning location)
+      direct_sents = list(sentences[str_detect(sentences, 
+                                             regex(paste0("\\b", location, "\\b"), 
+                                                  ignore_case = TRUE))]),
+      
+      # Context sentences (location + surrounding)
+      context_sents = list({
+        loc_indices <- which(str_detect(sentences, 
+                                      regex(paste0("\\b", location, "\\b"), 
+                                           ignore_case = TRUE)))
+        if(length(loc_indices) > 0) {
+          context_indices <- unique(unlist(lapply(loc_indices, function(i) {
+            c(max(1, i-1), i, min(length(sentences), i+1))
+          })))
+          sentences[context_indices]
+        } else {
+          character(0)
+        }
+      })
+    ) %>%
+    ungroup()
+  
+  # Calculate sentiment for direct sentences
+  direct_sentiment_data <- sentiment_results %>%
+    select(chapter, direct_sents) %>%
+    unnest(direct_sents) %>%
+    unnest_tokens(word, direct_sents) %>%
+    inner_join(get_sentiments("afinn"), by = "word") %>%
+    summarise(
+      direct_sentiment = mean(value),
+      direct_words = n()
+    )
+  
+  # Calculate sentiment for context sentences
+  context_sentiment_data <- sentiment_results %>%
+    select(chapter, context_sents) %>%
+    unnest(context_sents) %>%
+    unnest_tokens(word, context_sents) %>%
+    inner_join(get_sentiments("afinn"), by = "word") %>%
+    summarise(
+      context_sentiment = mean(value),
+      context_words = n()
+    )
+  
+  # Combine results
+  result <- data.frame(
+    location = location,
+    direct_sentiment = ifelse(nrow(direct_sentiment_data) > 0, 
+                            direct_sentiment_data$direct_sentiment, NA),
+    context_sentiment = ifelse(nrow(context_sentiment_data) > 0, 
+                             context_sentiment_data$context_sentiment, NA),
+    direct_words = ifelse(nrow(direct_sentiment_data) > 0, 
+                        direct_sentiment_data$direct_words, 0),
+    context_words = ifelse(nrow(context_sentiment_data) > 0, 
+                         context_sentiment_data$context_words, 0),
+    chapters_mentioned = nrow(relevant_chapters)
+  )
+  
+  return(result)
+}
+
+# Create detailed explanation table
+methodology_comparison <- tibble(
+  Method = c("Direct Sentiment", "Context Sentiment"),
+  Definition = c(
+    "Sentiment calculated from sentences that explicitly mention the location",
+    "Sentiment calculated from location sentences plus 1 sentence before and after"
+  ),
+  Purpose = c(
+    "Captures immediate emotional associations with the location name",
+    "Captures broader emotional context surrounding location mentions"
+  ),
+  Use_Case = c(
+    "Understanding direct emotional reactions to places",
+    "Understanding narrative atmosphere when locations are discussed"
+  )
+)
+
+kable_pdf(methodology_comparison, 
+          caption = "Direct vs Context Sentiment: Methodology Clarification",
+          col.names = c("Method", "Definition", "Purpose", "Use Case"))
+```
+```{r}
+# Install and load lexicon package for additional sentiment dictionaries
+library(lexicon)
+library(textdata)
+
+# Load multiple sentiment lexicons
+afinn <- get_sentiments("afinn")
+bing <- get_sentiments("bing") 
+nrc <- get_sentiments("nrc")
+
+tryCatch({
+  senticnet <- lexicon::hash_sentiment_senticnet
+  sentiwordnet <- lexicon::hash_sentiment_socal_google
+}, error = function(e) {
+  cat("Some lexicon package dictionaries may not be available\n")
+  senticnet <- NULL
+  sentiwordnet <- NULL
+})
+
+lexicon_comparison <- list(
+  AFINN = afinn,
+  Bing = bing,
+  NRC = nrc %>% filter(sentiment %in% c("positive", "negative"))
+)
+
+if(!is.null(senticnet)) {
+  # Convert senticnet to compatible format
+  senticnet_df <- data.frame(
+    word = names(senticnet),
+    sentiment = ifelse(senticnet > 0, "positive", "negative"),
+    stringsAsFactors = FALSE
+  )
+  lexicon_comparison$SenticNet <- senticnet_df
+}
+```
+
+```{r}
+# Get all unique words from the novel
+novel_words <- data %>%
+  unnest_tokens(word, text) %>%
+  anti_join(stop_words, by = "word") %>%  # Remove stop words for better analysis
+  count(word) %>%
+  arrange(desc(n))
+
+total_unique_words <- nrow(novel_words)
+total_word_instances <- sum(novel_words$n)
+
+cat("Novel Statistics:\n")
+cat("Unique words (excluding stop words):", total_unique_words, "\n")
+cat("Total word instances:", total_word_instances, "\n\n")
+
+# Calculate comprehensive coverage for each lexicon
+coverage_analysis <- map_dfr(names(lexicon_comparison), function(lex_name) {
+  lex_data <- lexicon_comparison[[lex_name]]
+  
+  # Debug: Print structure of lexicon
+  cat("\nAnalyzing lexicon:", lex_name, "\n")
+  cat("Columns:", paste(names(lex_data), collapse = ", "), "\n")
+  
+  # Find matched words
+  matched_words <- novel_words %>%
+    filter(word %in% lex_data$word)
+  
+  matched_unique <- nrow(matched_words)
+  matched_instances <- sum(matched_words$n)
+  
+  # Check lexicon format and calculate appropriate statistics
+  if("value" %in% names(lex_data)) {  
+    # AFINN format (numeric scores)
+    coverage_by_type <- lex_data %>%
+      inner_join(novel_words, by = "word") %>%
+      summarise(
+        matched_unique = n(),
+        matched_instances = sum(n),
+        avg_sentiment = mean(value),
+        sentiment_range = paste(min(value), "to", max(value))
+      )
+    
+    additional_info <- paste("Avg:", round(coverage_by_type$avg_sentiment, 2))
+    
+  } else if("sentiment" %in% names(lex_data)) {  
+    # Bing/NRC format (categorical)
+    # Get sentiment distribution
+    sentiment_dist <- lex_data %>%
+      inner_join(matched_words, by = "word") %>%
+      group_by(sentiment) %>%
+      summarise(count = n(), .groups = "drop")
+    
+    if(nrow(sentiment_dist) > 0) {
+      sentiment_types <- paste(unique(sentiment_dist$sentiment), collapse = ", ")
+    } else {
+      sentiment_types <- "none"
+    }
+    
+    additional_info <- sentiment_types
+    
+  } else {
+    # Unknown format
+    additional_info <- "unknown format"
+  }
+  
+  # Return results
+  tibble(
+    Lexicon = lex_name,
+    Dictionary_Size = nrow(lex_data),
+    Matched_Unique_Words = matched_unique,
+    Matched_Word_Instances = matched_instances,
+    Coverage_Unique_Percent = round(100 * matched_unique / total_unique_words, 2),
+    Coverage_Instance_Percent = round(100 * matched_instances / total_word_instances, 2),
+    Additional_Info = additional_info
+  )
+})
+
+kable_pdf(coverage_analysis,
+          caption = "Comprehensive Sentiment Lexicon Coverage Analysis",
+          col.names = c("Lexicon", "Dict Size", "Matched Words", "Matched Instances", 
+                       "Coverage (Words %)", "Coverage (Instances %)", "Additional Info"))
+```
+
+```{r}
+# Select the lexicon with highest coverage
+best_lexicon_name <- coverage_analysis %>%
+  arrange(desc(Coverage_Instance_Percent)) %>%
+  slice(1) %>%
+  pull(Lexicon)
+
+cat("Best performing lexicon:", best_lexicon_name, "\n")
+
+# Rerun sentiment analysis with the best lexicon
+best_lexicon_data <- lexicon_comparison[[best_lexicon_name]]
+
+# Function to convert different lexicon formats to AFINN-like numeric scores
+convert_to_numeric_sentiment <- function(lexicon_data) {
+  if("value" %in% names(lexicon_data)) {
+    return(lexicon_data)  # Already numeric (AFINN)
+  } else {
+    # Convert categorical to numeric
+    lexicon_data %>%
+      mutate(value = case_when(
+        sentiment == "positive" ~ 1,
+        sentiment == "negative" ~ -1,
+        sentiment == "joy" ~ 2,
+        sentiment == "trust" ~ 1,
+        sentiment == "fear" ~ -2,
+        sentiment == "anger" ~ -2,
+        sentiment == "sadness" ~ -2,
+        sentiment == "disgust" ~ -2,
+        sentiment == "surprise" ~ 0,
+        sentiment == "anticipation" ~ 1,
+        TRUE ~ 0
+      )) %>%
+      select(word, value)
+  }
+}
+
+best_lexicon_numeric <- convert_to_numeric_sentiment(best_lexicon_data)
+
+# Recalculate chapter sentiment with best lexicon
+chapter_sentiment_best <- data %>%
+  unnest_tokens(word, text) %>%
+  inner_join(best_lexicon_numeric, by = "word") %>%
+  group_by(chapter) %>%
+  summarize(
+    sentiment_score = mean(value),
+    sentiment_sd = sd(value),
+    n_sentiment_words = n(),
+    lexicon_used = best_lexicon_name
+  ) %>%
+  ungroup()
+
+# Compare with original AFINN results
+comparison_plot_data <- chapter_sentiment %>%
+  select(chapter, afinn_sentiment = sentiment_score) %>%
+  left_join(chapter_sentiment_best %>% 
+            select(chapter, best_sentiment = sentiment_score), 
+            by = "chapter") %>%
+  pivot_longer(cols = c(afinn_sentiment, best_sentiment),
+               names_to = "lexicon", values_to = "sentiment")
+
+# Plot comparison
+ggplot(comparison_plot_data, aes(x = chapter, y = sentiment, color = lexicon)) +
+  geom_line(size = 1) +
+  geom_point() +
+  scale_color_manual(values = c("afinn_sentiment" = "blue", "best_sentiment" = "red"),
+                     labels = c("AFINN", best_lexicon_name)) +
+  labs(x = "Chapter", y = "Sentiment Score", 
+       title = paste("Sentiment Comparison: AFINN vs", best_lexicon_name),
+       color = "Lexicon") +
+  theme_minimal()
+```
+
+
+```{r}
+# 1. Negation words and their scope
+negation_words <- c("not", "no", "never", "neither", "nor", "none", "nobody", 
+                   "nothing", "nowhere", "hardly", "barely", "scarcely")
+
+# 2. Intensifiers (amplifiers)
+intensifiers <- c("very", "extremely", "incredibly", "absolutely", "completely",
+                 "utterly", "totally", "highly", "particularly", "especially",
+                 "remarkably", "exceedingly", "exceptionally")
+
+# 3. Diminishers (downtoners)
+diminishers <- c("slightly", "somewhat", "rather", "fairly", "pretty",
+                "relatively", "moderately", "partially", "barely")
+
+# 4. Adversative conjunctions (but, however, although...)
+adversatives <- c("but", "however", "although", "though", "yet", "nevertheless",
+                 "nonetheless", "despite", "whereas", "while")
+
+# 5. Positive/negative context markers
+positive_markers <- c("fortunately", "luckily", "happily", "thankfully", "hopefully")
+negative_markers <- c("unfortunately", "sadly", "regrettably", "tragically", "unluckily")
+
+cat("Linguistic Feature Dictionaries Loaded:\n")
+cat("- Negation words:", length(negation_words), "\n")
+cat("- Intensifiers:", length(intensifiers), "\n")
+cat("- Diminishers:", length(diminishers), "\n")
+cat("- Adversatives:", length(adversatives), "\n")
+```
+```{r}
+analyze_contextual_sentiment <- function(text_data, sentiment_lexicon = afinn) {
+  
+  results <- text_data %>%
+    rowwise() %>%
+    mutate(
+      # Split into sentences
+      sentences = list(unlist(str_split(text, "(?<=[.!?])\\s+"))),
+      
+      # Analyze each sentence with linguistic features
+      sentence_analysis = list({
+        
+        sentence_scores <- map_df(sentences, function(sent) {
+          
+          # Tokenize sentence
+          words <- unlist(str_split(tolower(sent), "\\s+"))
+          words_clean <- str_replace_all(words, "[^a-z]", "")
+          
+          # Get base sentiment scores
+          word_sentiments <- tibble(word = words_clean) %>%
+            inner_join(sentiment_lexicon, by = "word")
+          
+          if(nrow(word_sentiments) == 0) {
+            return(tibble(
+              base_sentiment = 0,
+              adjusted_sentiment = 0,
+              has_negation = FALSE,
+              has_intensifier = FALSE,
+              has_adversative = FALSE,
+              word_count = length(words)
+            ))
+          }
+          
+          # Calculate base sentiment
+          base_sentiment <- mean(word_sentiments$value)
+          adjusted_sentiment <- base_sentiment
+          
+          # Feature detection
+          has_negation <- any(words_clean %in% negation_words)
+          has_intensifier <- any(words_clean %in% intensifiers)
+          has_diminisher <- any(words_clean %in% diminishers)
+          has_adversative <- any(words_clean %in% adversatives)
+          has_pos_marker <- any(words_clean %in% positive_markers)
+          has_neg_marker <- any(words_clean %in% negative_markers)
+          
+          # Apply linguistic rules
+          
+          # Rule 1: Negation flips and dampens sentiment
+          if(has_negation) {
+            # Find position of negation
+            neg_positions <- which(words_clean %in% negation_words)
+            # Negation typically affects next 3-4 words
+            affected_positions <- unique(unlist(lapply(neg_positions, function(p) (p+1):min(p+4, length(words)))))
+            
+            # Check if sentiment words are in negation scope
+            sent_positions <- which(words_clean %in% word_sentiments$word)
+            if(any(sent_positions %in% affected_positions)) {
+              adjusted_sentiment <- -base_sentiment * 0.7
+            }
+          }
+          
+          # Rule 2: Intensifiers amplify sentiment
+          if(has_intensifier) {
+            adjusted_sentiment <- adjusted_sentiment * 1.4
+          }
+          
+          # Rule 3: Diminishers reduce sentiment
+          if(has_diminisher) {
+            adjusted_sentiment <- adjusted_sentiment * 0.6
+          }
+          
+          # Rule 4: Adversatives create sentiment shift
+          # Sentiment after "but" is more important
+          if(has_adversative) {
+            adv_position <- min(which(words_clean %in% adversatives))
+            words_before <- words_clean[1:(adv_position-1)]
+            words_after <- words_clean[(adv_position+1):length(words_clean)]
+            
+            # Weight sentiment after adversative more heavily
+            sent_before <- word_sentiments %>% 
+              filter(word %in% words_before) %>% 
+              summarise(s = mean(value)) %>% 
+              pull(s)
+            
+            sent_after <- word_sentiments %>% 
+              filter(word %in% words_after) %>% 
+              summarise(s = mean(value)) %>% 
+              pull(s)
+            
+            if(length(sent_after) > 0 & length(sent_before) > 0) {
+              # After-clause is 70% of final sentiment
+              adjusted_sentiment <- sent_before * 0.3 + sent_after * 0.7
+            }
+          }
+          
+          # Rule 5: Context markers
+          if(has_pos_marker) {
+            adjusted_sentiment <- adjusted_sentiment + 0.5
+          }
+          if(has_neg_marker) {
+            adjusted_sentiment <- adjusted_sentiment - 0.5
+          }
+          
+          return(tibble(
+            base_sentiment = base_sentiment,
+            adjusted_sentiment = adjusted_sentiment,
+            has_negation = has_negation,
+            has_intensifier = has_intensifier,
+            has_adversative = has_adversative,
+            word_count = length(words)
+          ))
+        })
+        
+        sentence_scores
+      })
+    ) %>%
+    ungroup()
+  
+  # Aggregate sentence-level results to chapter level
+  chapter_results <- results %>%
+    select(chapter, sentence_analysis) %>%
+    unnest(sentence_analysis) %>%
+    group_by(chapter) %>%
+    summarise(
+      base_sentiment = mean(base_sentiment, na.rm = TRUE),
+      contextual_sentiment = mean(adjusted_sentiment, na.rm = TRUE),
+      sentiment_complexity = sd(adjusted_sentiment, na.rm = TRUE),
+      negation_frequency = mean(has_negation),
+      intensifier_frequency = mean(has_intensifier),
+      adversative_frequency = mean(has_adversative),
+      n_sentences = n()
+    ) %>%
+    ungroup()
+  
+  return(chapter_results)
+}
+
+# Apply advanced contextual analysis
+contextual_results <- analyze_contextual_sentiment(data, afinn)
+
+# Display comparison
+sentiment_comparison <- chapter_sentiment %>%
+  select(chapter, traditional_sentiment = sentiment_score) %>%
+  left_join(contextual_results %>% 
+            select(chapter, contextual_sentiment, sentiment_complexity, 
+                   negation_frequency, intensifier_frequency),
+            by = "chapter")
+
+kable_pdf(sentiment_comparison %>% head(15),
+          caption = "Traditional vs Advanced Contextual Sentiment Analysis",
+          digits = 3,
+          col.names = c("Chapter", "Traditional", "Contextual", "Complexity", 
+                       "Negation %", "Intensifier %"))
+```
+
+
+```{r}
+library(quanteda)
+
+# Create bigram and trigram sentiment analysis
+ngram_sentiment_analysis <- function(text_data, n = 2) {
+  
+  # Common sentiment-bearing n-grams
+  positive_bigrams <- c("very good", "well done", "great success", "good fortune",
+                       "happy moment", "pleasant surprise", "good news")
+  
+  negative_bigrams <- c("bad luck", "great danger", "terrible accident", 
+                        "sad news", "poor fellow", "difficult situation")
+  
+  results <- text_data %>%
+    rowwise() %>%
+    mutate(
+      # Extract bigrams
+      bigrams = list({
+        tokens <- tokens(text, what = "word")
+        bigrams <- tokens_ngrams(tokens, n = 2)
+        as.character(bigrams)
+      }),
+      
+      # Count sentiment bigrams
+      positive_bigrams_count = sum(str_detect(tolower(bigrams), 
+                                             paste(positive_bigrams, collapse = "|"))),
+      negative_bigrams_count = sum(str_detect(tolower(bigrams), 
+                                             paste(negative_bigrams, collapse = "|"))),
+      
+      # Calculate bigram sentiment score
+      bigram_sentiment = (positive_bigrams_count - negative_bigrams_count) / 
+                        (length(bigrams) + 1)  # +1 to avoid division by zero
+    ) %>%
+    ungroup() %>%
+    select(chapter, bigrams, positive_bigrams_count, negative_bigrams_count, bigram_sentiment)
+  
+  return(results)
+}
+
+# Apply n-gram analysis
+ngram_results <- ngram_sentiment_analysis(data)
+
+# Combine with other sentiment measures
+comprehensive_sentiment <- sentiment_comparison %>%
+  left_join(ngram_results %>% select(chapter, bigram_sentiment), by = "chapter")
+
+# Visualize comparison of methods
+ggplot(comprehensive_sentiment, aes(x = chapter)) +
+  geom_line(aes(y = traditional_sentiment, color = "Traditional"), size = 1) +
+  geom_line(aes(y = contextual_sentiment, color = "Contextual"), size = 1) +
+  geom_line(aes(y = bigram_sentiment * 5, color = "N-gram (scaled)"), 
+           size = 1, linetype = "dashed") +
+  scale_color_manual(values = c("Traditional" = "blue", 
+                               "Contextual" = "red", 
+                               "N-gram (scaled)" = "darkgreen")) +
+  labs(x = "Chapter", y = "Sentiment Score",
+       title = "Comparison of Sentiment Analysis Methods",
+       subtitle = "Traditional lexicon vs Contextual linguistic features vs N-gram patterns",
+       color = "Method") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+# Ensemble method: Combine multiple approaches for robust sentiment
+create_ensemble_sentiment <- function(traditional, contextual, ngram_score) {
+  
+  # Weighted ensemble
+  # Traditional: 40%, Contextual: 50%, N-gram: 10%
+  ensemble_score <- 0.4 * traditional + 0.5 * contextual + 0.1 * (ngram_score * 5)
+  
+  return(ensemble_score)
+}
+
+# Create ensemble sentiment scores
+ensemble_sentiment <- comprehensive_sentiment %>%
+  mutate(
+    ensemble_sentiment = create_ensemble_sentiment(
+      traditional_sentiment, 
+      contextual_sentiment, 
+      bigram_sentiment
+    )
+  )
+
+# Calculate improvement metrics
+improvement_analysis <- ensemble_sentiment %>%
+  mutate(
+    trad_vs_context_diff = abs(traditional_sentiment - contextual_sentiment),
+    complexity_indicator = sentiment_complexity,
+    linguistic_richness = negation_frequency + intensifier_frequency
+  ) %>%
+  summarise(
+    avg_method_difference = mean(trad_vs_context_diff, na.rm = TRUE),
+    max_method_difference = max(trad_vs_context_diff, na.rm = TRUE),
+    high_complexity_chapters = sum(complexity_indicator > 1, na.rm = TRUE),
+    avg_linguistic_richness = mean(linguistic_richness, na.rm = TRUE)
+  )
+
+cat("\nEnsemble Sentiment Analysis Summary:\n")
+cat("Average difference between methods:", round(improvement_analysis$avg_method_difference, 3), "\n")
+cat("Maximum difference between methods:", round(improvement_analysis$max_method_difference, 3), "\n")
+cat("Chapters with high sentiment complexity:", improvement_analysis$high_complexity_chapters, "\n")
+cat("Average linguistic richness score:", round(improvement_analysis$avg_linguistic_richness, 3), "\n")
+
+# Display ensemble results
+kable_pdf(ensemble_sentiment %>% 
+          select(chapter, traditional_sentiment, contextual_sentiment, 
+                 ensemble_sentiment) %>%
+          head(15),
+          caption = "Ensemble Sentiment Scores Combining Multiple Methods",
+          digits = 3,
+          col.names = c("Chapter", "Traditional", "Contextual", "Ensemble"))
+```
+```{r}
+# Detect significant sentiment shifts within chapters
+detect_sentiment_shifts <- function(text_data, sentiment_lexicon = afinn) {
+  
+  shift_analysis <- text_data %>%
+    rowwise() %>%
+    mutate(
+      # Divide chapter into thirds
+      text_length = nchar(text),
+      third_size = ceiling(text_length / 3),
+      
+      # Extract three parts
+      part1 = substr(text, 1, third_size),
+      part2 = substr(text, third_size + 1, 2 * third_size),
+      part3 = substr(text, 2 * third_size + 1, text_length),
+      
+      # Calculate sentiment for each part
+      sentiment_part1 = {
+        words <- tibble(word = tolower(unlist(str_split(part1, "\\s+")))) %>%
+          inner_join(sentiment_lexicon, by = "word")
+        if(nrow(words) > 0) mean(words$value) else 0
+      },
+      
+      sentiment_part2 = {
+        words <- tibble(word = tolower(unlist(str_split(part2, "\\s+")))) %>%
+          inner_join(sentiment_lexicon, by = "word")
+        if(nrow(words) > 0) mean(words$value) else 0
+      },
+      
+      sentiment_part3 = {
+        words <- tibble(word = tolower(unlist(str_split(part3, "\\s+")))) %>%
+          inner_join(sentiment_lexicon, by = "word")
+        if(nrow(words) > 0) mean(words$value) else 0
+      },
+      
+      # Calculate shift magnitude
+      shift_1to2 = sentiment_part2 - sentiment_part1,
+      shift_2to3 = sentiment_part3 - sentiment_part2,
+      total_shift = abs(shift_1to2) + abs(shift_2to3),
+      
+      # Detect dramatic shifts
+      has_dramatic_shift = total_shift > 2
+    ) %>%
+    ungroup()
+  
+  return(shift_analysis)
+}
+
+# Apply shift detection
+shift_results <- detect_sentiment_shifts(data)
+
+# Identify chapters with dramatic emotional shifts
+dramatic_chapters <- shift_results %>%
+  filter(has_dramatic_shift) %>%
+  select(chapter, sentiment_part1, sentiment_part2, sentiment_part3, 
+         shift_1to2, shift_2to3, total_shift) %>%
+  arrange(desc(total_shift))
+
+kable_pdf(dramatic_chapters %>% head(10),
+          caption = "Chapters with Dramatic Emotional Shifts",
+          digits = 2,
+          col.names = c("Chapter", "Start", "Middle", "End", 
+                       "Shift 1→2", "Shift 2→3", "Total Shift"))
+
+# Visualize sentiment trajectories for top shifting chapters
+top_shift_chapters <- dramatic_chapters$chapter[1:min(6, nrow(dramatic_chapters))]
+
+shift_viz_data <- shift_results %>%
+  filter(chapter %in% top_shift_chapters) %>%
+  select(chapter, sentiment_part1, sentiment_part2, sentiment_part3) %>%
+  pivot_longer(cols = starts_with("sentiment_"), 
+               names_to = "part", 
+               values_to = "sentiment") %>%
+  mutate(part = factor(part, 
+                      levels = c("sentiment_part1", "sentiment_part2", "sentiment_part3"),
+                      labels = c("Beginning", "Middle", "End")))
+
+ggplot(shift_viz_data, aes(x = part, y = sentiment, group = chapter, color = factor(chapter))) +
+  geom_line(size = 1.2, alpha = 0.7) +
+  geom_point(size = 3) +
+  scale_color_brewer(palette = "Set2", name = "Chapter") +
+  labs(x = "Chapter Section", y = "Sentiment Score",
+       title = "Emotional Trajectories in High-Shift Chapters",
+       subtitle = "Tracking sentiment changes within individual chapters") +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+## Aspect-Based Sentiment Analysis (Location-Focused)
+
+```{r}
+# Aspect-based sentiment analysis with locations as aspects
+perform_aspect_sentiment_analysis <- function(text_data, aspects) {
+  
+  aspect_sentiments <- map_dfr(aspects, function(aspect) {
+    
+    cat("Analyzing aspect:", aspect, "\n")
+    
+    # Find sentences containing the aspect (location)
+    # Step 1: Extract all sentences from all chapters
+    all_sentences <- text_data %>%
+      rowwise() %>%
+      mutate(
+        sentences = list(unlist(str_split(text, "(?<=[.!?])\\s+")))
+      ) %>%
+      ungroup() %>%
+      select(chapter, sentences) %>%
+      unnest(sentences)
+    
+    # Step 2: Filter sentences containing the aspect
+    aspect_sentences <- all_sentences %>%
+      filter(str_detect(sentences, regex(paste0("\\b", aspect, "\\b"), ignore_case = TRUE)))
+    
+    # Check if any sentences found
+    if(nrow(aspect_sentences) == 0) {
+      return(tibble(
+        aspect = aspect, 
+        sentiment = NA, 
+        confidence = 0, 
+        sentence_count = 0, 
+        chapters = 0,
+        word_count = 0
+      ))
+    }
+    
+    # Analyze sentiment of aspect-specific sentences
+    aspect_sentiment <- aspect_sentences %>%
+      unnest_tokens(word, sentences) %>%
+      inner_join(afinn, by = "word") %>%
+      summarise(
+        sentiment = mean(value),
+        sentiment_sd = sd(value),
+        word_count = n()
+      )
+    
+    # Calculate confidence based on consistency and sample size
+    confidence_score <- if(nrow(aspect_sentiment) > 0 && !is.na(aspect_sentiment$sentiment_sd)) {
+      # Higher confidence with more words and lower variance
+      base_confidence <- 1 / (1 + aspect_sentiment$sentiment_sd)
+      sample_size_factor <- min(1, sqrt(aspect_sentiment$word_count / 50))
+      base_confidence * sample_size_factor
+    } else {
+      0
+    }
+    
+    tibble(
+      aspect = aspect,
+      sentiment = ifelse(nrow(aspect_sentiment) > 0, aspect_sentiment$sentiment, 0),
+      confidence = confidence_score,
+      sentence_count = nrow(aspect_sentences),
+      chapters = n_distinct(aspect_sentences$chapter),
+      word_count = ifelse(nrow(aspect_sentiment) > 0, aspect_sentiment$word_count, 0)
+    )
+  })
+  
+  return(aspect_sentiments)
+}
+
+# Perform aspect-based analysis for all major locations
+cat("\nPerforming aspect-based sentiment analysis for all major locations...\n")
+location_aspect_analysis <- perform_aspect_sentiment_analysis(data, major_locations)
+
+# Display summary
+cat("\nAspect-Based Analysis Complete!\n")
+cat("Locations analyzed:", nrow(location_aspect_analysis), "\n")
+cat("Locations with sentiment data:", sum(!is.na(location_aspect_analysis$sentiment)), "\n\n")
+
+# Visualize aspect-based results
+ggplot(location_aspect_analysis %>% filter(!is.na(sentiment)), 
+       aes(x = reorder(aspect, sentiment), y = sentiment)) +
+  geom_col(aes(fill = sentiment, alpha = confidence), width = 0.7) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "green", midpoint = 0) +
+  scale_alpha_continuous(range = c(0.3, 1)) +
+  coord_flip() +
+  labs(x = "Location (Aspect)", y = "Aspect-Based Sentiment",
+       title = "Aspect-Based Sentiment Analysis: Locations as Aspects",
+       subtitle = "Transparency indicates confidence level (based on consistency and sample size)") +
+  theme_minimal()
+
+# Create detailed results table
+aspect_results_detailed <- location_aspect_analysis %>% 
+  arrange(desc(sentiment)) %>%
+  filter(!is.na(sentiment)) %>%
+  select(aspect, sentiment, confidence, sentence_count, chapters, word_count)
+
+kable_pdf(aspect_results_detailed,
+          caption = "Aspect-Based Sentiment Analysis Results",
+          col.names = c("Location", "Sentiment", "Confidence", "Sentences", "Chapters", "Words"),
+          digits = 3)
+
+# Additional analysis: Compare aspect-based with context-based sentiment
+if(exists("location_sentiments_display")) {
+  sentiment_method_comparison <- location_aspect_analysis %>%
+    filter(!is.na(sentiment)) %>%
+    rename(aspect_sentiment = sentiment) %>%
+    left_join(location_sentiments_display %>% 
+              select(Location, Context_Sentiment), 
+              by = c("aspect" = "Location")) %>%
+    mutate(
+      method_difference = aspect_sentiment - Context_Sentiment,
+      agreement = abs(method_difference) < 0.5
+    )
+  
+  cat("\nMethod Comparison Summary:\n")
+  cat("Locations with high agreement (diff < 0.5):", sum(sentiment_method_comparison$agreement, na.rm = TRUE), "\n")
+  cat("Average absolute difference:", round(mean(abs(sentiment_method_comparison$method_difference), na.rm = TRUE), 3), "\n")
+}
+```
+
+```{r}
+chapter_words <- data %>%
+  unnest_tokens(word, text) %>%
+  anti_join(stop_words, by = "word") %>%
+  # Also remove common novel-specific words if needed
+  filter(!word %in% c("fogg", "passepartout", "fix", "aouda", "chapter"))
+
+# Count word frequencies per chapter
+chapter_word_counts <- chapter_words %>%
+  count(chapter, word, sort = TRUE)
+
+# Calculate TF-IDF
+chapter_tf_idf <- chapter_word_counts %>%
+  bind_tf_idf(term = word, document = chapter, n = n) %>%
+  arrange(desc(tf_idf))
+
+# Show a table of the highest TF-IDF words overall
+# These are the most unique words in the entire novel
+kable_pdf(
+  chapter_tf_idf %>% head(15),
+  caption = "Top 15 Most Unique Words (Highest TF-IDF) in the Novel",
+  col.names = c("Chapter", "Word", "n", "TF", "IDF", "TF-IDF"),
+  digits = 3
+)
+```
+
+```{r}
+# Visualize the top TF-IDF words per chapter
+# Get the top 5 TF-IDF words for each chapter
+top_chapter_words <- chapter_tf_idf %>%
+  arrange(chapter, desc(tf_idf)) %>%
+  group_by(chapter) %>%
+  slice_max(order_by = tf_idf, n = 5) %>%
+  ungroup()
+
+# Select a sample of chapters for a clear visualization
+# For example, chapters 1, 5, 10, 15, 20, 25, 30, 35
+sample_chapters <- c(1, 5, 10, 15, 20, 25, 30, 35)
+
+ggplot(top_chapter_words %>% filter(chapter %in% sample_chapters),
+       aes(x = reorder_within(word, tf_idf, chapter), y = tf_idf, fill = factor(chapter))) +
+  geom_col(show.legend = FALSE) +
+  scale_x_reordered() +
+  facet_wrap(~ chapter, scales = "free_y") +
+  coord_flip() +
+  labs(x = "Word", y = "TF-IDF Score",
+       title = "Top 5 Unique Keywords (TF-IDF) for Selected Chapters",
+       subtitle = "Words that best define each chapter's unique content") +
+  theme(legend.position = "none")
+```
+
+
+
